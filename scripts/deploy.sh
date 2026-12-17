@@ -80,6 +80,7 @@ if [[ -z "${SKIP_SETUP:-}" ]]; then
     cloudtrace.googleapis.com \
     iam.googleapis.com \
     logging.googleapis.com \
+    modelarmor.googleapis.com \
     run.googleapis.com \
     secretmanager.googleapis.com \
     telemetry.googleapis.com \
@@ -104,11 +105,21 @@ if ! gcloud iam service-accounts describe "$TOOLBOX_SA" --project="$PROJECT" &>/
 fi
 
 echo "  Granting BigQuery roles to ${TOOLBOX_SA}..."
-for ROLE in roles/bigquery.jobUser roles/bigquery.dataEditor; do
-  retry gcloud projects add-iam-policy-binding "$PROJECT" \
-    --member="serviceAccount:${TOOLBOX_SA}" --role="$ROLE" \
-    --condition=None --quiet
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="serviceAccount:${TOOLBOX_SA}" --role="roles/bigquery.jobUser" \
+  --condition=None --quiet
+
+echo "  Granting least-privilege table-level BigQuery roles to ${TOOLBOX_SA}..."
+for TABLE in sales customers; do
+  retry bq add-iam-policy-binding --table \
+    --member="serviceAccount:${TOOLBOX_SA}" \
+    --role="roles/bigquery.dataViewer" \
+    "${PROJECT}:harden_retail.${TABLE}" &>/dev/null
 done
+retry bq add-iam-policy-binding --table \
+  --member="serviceAccount:${TOOLBOX_SA}" \
+  --role="roles/bigquery.dataEditor" \
+  "${PROJECT}:harden_retail.support_notes" &>/dev/null
 
 created_secret=0
 if gcloud secrets describe "$TOOLBOX_SECRET" --project="$PROJECT" &>/dev/null; then
@@ -149,7 +160,7 @@ echo "[5/6] Deploying agent to agent runtime with Agent Identity..."
 # agents-cli resets the two OTel content capture variables on every deploy, so
 # pass all three trace variables and TOOLBOX_URL each time.
 agents-cli deploy --agent-identity --project="$PROJECT" --no-confirm-project \
-  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
+  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT,MODEL_ARMOR_TEMPLATE=projects/${PROJECT}/locations/${REGION}/templates/retail-agent-armor,MODEL_ARMOR_LOCATION=${REGION}"
 
 PRINCIPAL=$(uv run python scripts/engine.py principal)
 echo "  Agent Identity: ${PRINCIPAL}"
@@ -157,6 +168,10 @@ echo "  Granting Cloud Run invoker access on ${TOOLBOX_SERVICE}..."
 retry gcloud run services add-iam-policy-binding "$TOOLBOX_SERVICE" \
   --project="$PROJECT" --region="$REGION" \
   --member="$PRINCIPAL" --role=roles/run.invoker --quiet
+echo "  Granting Model Armor user access to ${PRINCIPAL}..."
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="$PRINCIPAL" --role=roles/modelarmor.user \
+  --condition=None --quiet
 
 echo "[6/6] Granting scorer access and warming code sandbox..."
 if [[ -n "${SCORER_SERVICE_ACCOUNT:-}" ]]; then
